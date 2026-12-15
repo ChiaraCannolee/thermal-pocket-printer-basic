@@ -54,18 +54,20 @@ except ImportError:
 SERVICE_UUID     = "0000ff00-0000-1000-8000-00805f9b34fb"
 WRITE_CHAR_UUID  = "0000ff02-0000-1000-8000-00805f9b34fb"
 NOTIFY_CHAR_UUID = "0000ff01-0000-1000-8000-00805f9b34fb"
+FLOW_CHAR_UUID   = "0000ff03-0000-1000-8000-00805f9b34fb"
 
 DEFAULT_WIDTH  = 384
 DEFAULT_FEED   = 80
 CHUNK_SIZE     = 512
-CHUNK_DELAY    = 0.01
+CHUNK_DELAY    = 0.1
+CREDIT_TIMEOUT = 5.0
 
-SCAN_KEYWORDS = ["C&CO", "3128", "L1S", "LUCK", "LJ", "DP-", "CRAFTS"]
+SCAN_KEYWORDS = ["C&CO", "3128", "L1S", "LUCK", "LJ", "DP-", "CRAFTS", "PPS1"]
 
-
-# ── Notification handling ────────────────────────────────────────────
+# ── Notification & flow control handling ─────────────────────────────
 
 received_data = []
+
 
 def notification_handler(sender, data):
     received_data.append(data)
@@ -78,9 +80,64 @@ def get_response_text():
             text = d.decode('ascii', errors='ignore').strip('\x00')
             if text:
                 return text
-        except:
+        except Exception:
             pass
     return None
+
+
+class FlowController:
+    """Credit-based flow control for LuckPrinter BLE transfers (FF03).
+
+    Expected FF03 frames:
+      - 0x01, nn       -> grants `nn` packet credits
+      - 0x02, ll, hh   -> sets packet size limit (little-endian uint16)
+    """
+
+    def __init__(self):
+        self.credits = 0
+        self.credits_seen = False
+        self.packet_limit = None
+        self._event = asyncio.Event()
+
+    def handle_notify(self, _sender, data):
+        raw = bytes(data)
+        i = 0
+        updated = False
+        while i < len(raw):
+            op = raw[i]
+            if op == 0x01 and i + 1 < len(raw):
+                nn = raw[i + 1]
+                self.credits += nn
+                self.credits_seen = True
+                updated = True
+                i += 2
+            elif op == 0x02 and i + 2 < len(raw):
+                ll, hh = raw[i + 1], raw[i + 2]
+                limit = ll | (hh << 8)
+                if limit > 0:
+                    self.packet_limit = limit
+                i += 3
+            else:
+                i += 1
+        if updated:
+            self._event.set()
+
+    def consume_credit(self):
+        if self.credits > 0:
+            self.credits -= 1
+        if self.credits <= 0:
+            self._event.clear()
+
+    async def wait_or_fallback(self, timeout=CREDIT_TIMEOUT):
+        """Return True if a credit is available, False if using time fallback."""
+        if self.credits > 0:
+            return True
+        self._event.clear()
+        try:
+            await asyncio.wait_for(self._event.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return self.credits_seen
 
 
 # ── Image processing ─────────────────────────────────────────────────
@@ -202,11 +259,11 @@ def create_test_image(width_px=DEFAULT_WIDTH):
     try:
         font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 36)
         font_sm = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 18)
-    except:
+    except Exception:
         try:
             font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 36)
             font_sm = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 18)
-        except:
+        except Exception:
             font = ImageFont.load_default()
             font_sm = font
 
@@ -236,7 +293,6 @@ def create_test_image(width_px=DEFAULT_WIDTH):
 
 def create_text_image(text, width_px=DEFAULT_WIDTH, font_size=48):
     """Render text as an image for printing."""
-    # Try to find a good font
     fonts_to_try = [
         "/System/Library/Fonts/Helvetica.ttc",
         "/System/Library/Fonts/SFCompact.ttf",
@@ -249,19 +305,17 @@ def create_text_image(text, width_px=DEFAULT_WIDTH, font_size=48):
         try:
             font = ImageFont.truetype(font_path, font_size)
             break
-        except:
+        except Exception:
             continue
     if font is None:
         font = ImageFont.load_default()
 
-    # Measure text
     dummy = Image.new('L', (1, 1))
     draw = ImageDraw.Draw(dummy)
     bbox = draw.textbbox((0, 0), text, font=font)
     text_w = bbox[2] - bbox[0]
     text_h = bbox[3] - bbox[1]
 
-    # Handle multi-line and wrapping
     padding = 20
     img_height = text_h + padding * 2
 
@@ -292,39 +346,73 @@ def build_gs_v_0(bitmap_data, width_bytes, height_px, mode=0):
 
 # ── BLE communication ─────────────────────────────────────────────────
 
-async def ble_send_chunked(client, data, label="data"):
-    """Send data in BLE-sized chunks.
+def _resolve_chunk_size(client, flow=None):
+    """Determine safe write chunk size from characteristic MTU limit and FF03."""
+    max_chunk = CHUNK_SIZE
+    char = client.services.get_characteristic(WRITE_CHAR_UUID)
+    if char is not None and char.max_write_without_response_size > 0:
+        max_chunk = min(max_chunk, char.max_write_without_response_size)
+    if flow is not None and flow.packet_limit:
+        max_chunk = min(max_chunk, flow.packet_limit)
+    return max(1, max_chunk)
 
-    CHUNK_SIZE (512) is an upper bound, not a guarantee: it only works if
-    the connection actually negotiated a large enough ATT MTU. Writing more
-    than that in one write-without-response call makes BlueZ reject it
-    outright with "org.bluez.Error.Failed: Failed to initiate write" rather
-    than trimming it, so we cap to what the characteristic actually reports
-    it can take.
-    """
-    chunk_size = CHUNK_SIZE
+
+async def ble_send_chunked(client, data, label="data", flow=None):
+    """Send data in BLE-sized chunks using FF03 credit flow control when available."""
     char = client.services.get_characteristic(WRITE_CHAR_UUID)
     if char is not None:
-        # BlueZ reports the ATT minimum (20 bytes) until MTU negotiation
-        # with the printer finishes, which can take a moment after connect,
-        # and on BlueZ < 5.62 it never reports anything else. Give it a
-        # little time to settle on a bigger value; if it doesn't, we just
-        # chunk smaller instead of sending an oversized write.
         for _ in range(20):
             if char.max_write_without_response_size > 20:
                 break
             await asyncio.sleep(0.1)
-        chunk_size = min(CHUNK_SIZE, char.max_write_without_response_size)
 
+    # Give FF03 a brief window to deliver initial packet_limit / credits if supported
+    if flow is not None and not flow.credits_seen and flow.packet_limit is None:
+        try:
+            await asyncio.wait_for(flow._event.wait(), timeout=0.3)
+        except asyncio.TimeoutError:
+            pass
+
+    chunk_size = _resolve_chunk_size(client, flow)
     total = len(data)
     sent = 0
+    chunks = 0
+    credit_chunks = 0
+    fallback_chunks = 0
+
     while sent < total:
+        chunk_size = _resolve_chunk_size(client, flow)
+
+        if flow is not None:
+            has_credit = await flow.wait_or_fallback()
+            if has_credit:
+                flow.consume_credit()
+                credit_chunks += 1
+            else:
+                await asyncio.sleep(CHUNK_DELAY)
+                fallback_chunks += 1
+        else:
+            await asyncio.sleep(CHUNK_DELAY)
+            fallback_chunks += 1
+
         chunk = data[sent:sent + chunk_size]
         await client.write_gatt_char(WRITE_CHAR_UUID, chunk, response=False)
         sent += len(chunk)
-        await asyncio.sleep(CHUNK_DELAY)
-    chunks = (total + chunk_size - 1) // chunk_size
-    print(f"  Sent {label}: {total:,} bytes ({chunks} chunks, {chunk_size}B each)")
+        chunks += 1
+
+    mode_info = ""
+    if flow is not None:
+        if credit_chunks and not fallback_chunks:
+            mode_info = ", FF03 credit flow"
+        elif credit_chunks and fallback_chunks:
+            mode_info = f", {credit_chunks} credit / {fallback_chunks} fallback chunks"
+        else:
+            mode_info = ", fallback delay"
+
+    print(
+        f"  Sent {label}: {total:,} bytes "
+        f"({chunks} chunks, up to {chunk_size}B each{mode_info})"
+    )
 
 
 async def ble_command(client, cmd_bytes, label="cmd", wait=0.3):
@@ -340,9 +428,6 @@ async def find_printer(address=None, timeout=8.0):
         return address
 
     print("  Scanning for printers...")
-    # return_adv=True gives us (BLEDevice, AdvertisementData) pairs. RSSI
-    # lives on AdvertisementData as of Bleak 0.19+; BLEDevice.rssi was
-    # removed in Bleak 1.0.
     found = await BleakScanner.discover(timeout=timeout, return_adv=True)
     devices = [(d, adv) for d, adv in found.values()]
 
@@ -438,16 +523,20 @@ async def cmd_info(args):
                         print(f"  {label:12s}: {', '.join(flags) if flags else 'ready'}")
                     else:
                         print(f"  {label:12s}: {raw.hex()}")
-                except:
+                except Exception:
                     print(f"  {label:12s}: {raw.hex()}")
             else:
                 print(f"  {label:12s}: no response")
 
-        await client.stop_notify(NOTIFY_CHAR_UUID)
+        try:
+            if client.is_connected:
+                await client.stop_notify(NOTIFY_CHAR_UUID)
+        except Exception as e:
+            print(f"Notification cleanup warning: {e}")
 
 
 async def cmd_print(args, img):
-    """Core print function."""
+    """Core print function with FF03 flow control and safe BLE notification cleanup."""
     address = await find_printer(args.address)
     if not address:
         return
@@ -462,51 +551,90 @@ async def cmd_print(args, img):
     copies = getattr(args, 'copies', 1) or 1
     label_mode = getattr(args, 'label', False)
 
+    flow = FlowController()
+
     async with BleakClient(address, timeout=15.0) as client:
-        await client.start_notify(NOTIFY_CHAR_UUID, notification_handler)
-        await asyncio.sleep(0.3)
+        notify_started = False
+        flow_started = False
 
-        # Set density if specified
-        if args.density is not None:
-            density = max(0, min(2, args.density))
-            print(f"  Setting density: {density}")
-            await ble_command(client, bytes([0x10, 0xFF, 0x10, 0x00, density]))
+        try:
+            await client.start_notify(NOTIFY_CHAR_UUID, notification_handler)
+            notify_started = True
 
-        for copy in range(copies):
-            if copies > 1:
-                print(f"\n  Copy {copy + 1}/{copies}")
+            if client.services.get_characteristic(FLOW_CHAR_UUID) is not None:
+                try:
+                    await client.start_notify(FLOW_CHAR_UUID, flow.handle_notify)
+                    flow_started = True
+                except Exception as e:
+                    print(f"  Flow control notify warning: {e}")
 
-            # Enable printer
-            await ble_command(client, bytes([0x10, 0xFF, 0xF1, 0x03]))
+            await asyncio.sleep(0.3)
 
-            # Wake up
-            await ble_command(client, bytes(12))
+            # Set density if specified
+            if args.density is not None:
+                density = max(0, min(2, args.density))
+                print(f"  Setting density: {density}")
+                await ble_command(
+                    client,
+                    bytes([0x10, 0xFF, 0x10, 0x00, density])
+                )
 
-            # Label mode: adjust position on first copy
-            if label_mode and copy == 0:
-                await ble_command(client, bytes([0x1F, 0x11, 0x51]))
+            for copy in range(copies):
+                if copies > 1:
+                    print(f"\n  Copy {copy + 1}/{copies}")
 
-            # Send bitmap
-            print("  Printing...")
-            await ble_send_chunked(client, gs_command, "bitmap")
-            await asyncio.sleep(0.5)
+                if not client.is_connected:
+                    raise RuntimeError("Printer disconnected before printing.")
 
-            if label_mode:
-                # Position to next label
-                await ble_command(client, bytes([0x1D, 0x0C]))
-                # Adjust position on last copy
-                if copy == copies - 1:
-                    await ble_command(client, bytes([0x1F, 0x11, 0x50]))
-            else:
-                # Feed paper
-                feed = args.feed or DEFAULT_FEED
-                await ble_command(client, bytes([0x1B, 0x4A, feed]))
+                # Enable printer
+                await ble_command(client, bytes([0x10, 0xFF, 0xF1, 0x03]))
 
-            # Stop print job
-            await ble_command(client, bytes([0x10, 0xFF, 0xF1, 0x45]), wait=2.0)
+                # Wake up
+                await ble_command(client, bytes(12))
 
-        await client.stop_notify(NOTIFY_CHAR_UUID)
+                # Label mode
+                if label_mode and copy == 0:
+                    await ble_command(client, bytes([0x1F, 0x11, 0x51]))
 
+                # Send bitmap
+                print("  Printing...")
+                await ble_send_chunked(client, gs_command, "bitmap", flow=flow)
+
+                await asyncio.sleep(0.5)
+
+                if label_mode:
+                    await ble_command(client, bytes([0x1D, 0x0C]))
+
+                    if copy == copies - 1:
+                        await ble_command(client, bytes([0x1F, 0x11, 0x50]))
+                else:
+                    feed = max(0, min(255, args.feed or DEFAULT_FEED))
+                    await ble_command(client, bytes([0x1B, 0x4A, feed]))
+
+                # Stop print job
+                await ble_command(
+                    client,
+                    bytes([0x10, 0xFF, 0xF1, 0x45]),
+                    wait=2.0
+                )
+
+            print("  Print data transmission completed.")
+
+        finally:
+            if client.is_connected:
+                if flow_started:
+                    try:
+                        await client.stop_notify(FLOW_CHAR_UUID)
+                    except Exception as e:
+                        print(f"  Flow notification cleanup warning: {e}")
+                if notify_started:
+                    try:
+                        await client.stop_notify(NOTIFY_CHAR_UUID)
+                        print("  Bluetooth notifications stopped.")
+                    except Exception as e:
+                        print(f"  Notification cleanup warning: {e}")
+
+    print("  BLE connection closed.")
     print("  Done!")
 
 
